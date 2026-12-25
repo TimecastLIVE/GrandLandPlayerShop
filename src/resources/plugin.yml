@@ -1,0 +1,25 @@
+name: GrandLandPlayerShop
+version: 1.0.0
+main: com.grandland.playershop.GrandLandPlayerShopPlugin
+api-version: '1.21'
+depend:
+  - Vault
+softdepend:
+  - GriefDefender
+description: Player chest sign shops supporting single & double chests, BUY/SELL modes, and GriefDefender rented admin stalls
+author: GrandLand
+commands:
+  pshop:
+    description: Player Chest Shop help, list, and admin reload
+    usage: /pshop [help|list|reload]
+    aliases: [playershop, chestshop]
+permissions:
+  grandlandplayershop.use:
+    description: Buy and sell at player chest shops
+    default: true
+  grandlandplayershop.create:
+    description: Create player chest shops (Merchant+)
+    default: false
+  grandlandplayershop.admin:
+    description: Manage/remove any player chest shop and reload config
+    default: op

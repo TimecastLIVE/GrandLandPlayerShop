@@ -1,0 +1,9 @@
+# GrandLandPlayerShop Configuration
+currency-symbol: "⛃"
+
+# Shop transaction tax (0.0 = 0% tax)
+shop-tax: 0.0
+
+# Block hoppers from extracting items out of registered player shop chests
+# (Hoppers can still restock/feed into shop chests!)
+block-hopper-extract: true

@@ -1,0 +1,974 @@
+package com.grandland.playershop;
+
+import net.milkbowl.vault.economy.Economy;
+import net.milkbowl.vault.economy.EconomyResponse;
+import org.bukkit.Bukkit;
+import org.bukkit.ChatColor;
+import org.bukkit.Location;
+import org.bukkit.Material;
+import org.bukkit.OfflinePlayer;
+import org.bukkit.Sound;
+import org.bukkit.World;
+import org.bukkit.block.Block;
+import org.bukkit.block.BlockFace;
+import org.bukkit.block.BlockState;
+import org.bukkit.block.Chest;
+import org.bukkit.block.DoubleChest;
+import org.bukkit.block.Sign;
+import org.bukkit.block.data.BlockData;
+import org.bukkit.block.data.type.WallSign;
+import org.bukkit.command.Command;
+import org.bukkit.command.CommandSender;
+import org.bukkit.command.TabCompleter;
+import org.bukkit.configuration.ConfigurationSection;
+import org.bukkit.configuration.file.YamlConfiguration;
+import org.bukkit.enchantments.Enchantment;
+import org.bukkit.entity.Player;
+import org.bukkit.event.Event;
+import org.bukkit.event.EventHandler;
+import org.bukkit.event.EventPriority;
+import org.bukkit.event.Listener;
+import org.bukkit.event.block.Action;
+import org.bukkit.event.block.BlockBreakEvent;
+import org.bukkit.event.block.BlockExplodeEvent;
+import org.bukkit.event.block.SignChangeEvent;
+import org.bukkit.event.entity.EntityExplodeEvent;
+import org.bukkit.event.inventory.InventoryMoveItemEvent;
+import org.bukkit.event.player.PlayerInteractEvent;
+import org.bukkit.event.player.PlayerJoinEvent;
+import org.bukkit.inventory.EquipmentSlot;
+import org.bukkit.inventory.Inventory;
+import org.bukkit.inventory.InventoryHolder;
+import org.bukkit.inventory.ItemStack;
+import org.bukkit.inventory.meta.ItemMeta;
+import org.bukkit.plugin.RegisteredServiceProvider;
+import org.bukkit.plugin.java.JavaPlugin;
+
+import java.io.File;
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.UUID;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+public final class GrandLandPlayerShopPlugin extends JavaPlugin implements Listener, TabCompleter {
+
+    private static final Pattern BUY_PAT = Pattern.compile("(?i)b\\s*[:=]?\\s*([0-9]+(?:\\.[0-9]+)?)");
+    private static final Pattern SELL_PAT = Pattern.compile("(?i)s\\s*[:=]?\\s*([0-9]+(?:\\.[0-9]+)?)");
+    private static final Pattern PLAIN_NUM = Pattern.compile("^\\s*([0-9]+(?:\\.[0-9]+)?)\\s*$");
+
+    private Economy economy;
+    private File dataFile;
+
+    // Config
+    private String currencySymbol;
+    private double shopTax;
+    private boolean blockHopperExtract;
+
+    // signLocKey -> ShopRecord
+    private final Map<String, ShopRecord> shops = new LinkedHashMap<>();
+    // chestLocKey -> signLocKey (fast lookup for protection / double-chest safety)
+    private final Map<String, String> chestToSign = new HashMap<>();
+    // Offline owner sales summary
+    private final Map<UUID, OfflineSummary> pendingSummaries = new HashMap<>();
+
+    @Override
+    public void onEnable() {
+        saveDefaultConfig();
+        loadSettings();
+
+        if (!setupVault()) {
+            getLogger().severe("Vault Economy not found! Disabling GrandLandPlayerShop.");
+            getServer().getPluginManager().disablePlugin(this);
+            return;
+        }
+
+        this.dataFile = new File(getDataFolder(), "shops.yml");
+        loadData();
+
+        getServer().getPluginManager().registerEvents(this, this);
+        if (getCommand("pshop") != null) {
+            getCommand("pshop").setExecutor(this);
+            getCommand("pshop").setTabCompleter(this);
+        }
+
+        getLogger().info("GrandLandPlayerShop v" + getDescription().getVersion()
+            + " enabled (" + shops.size() + " player shops loaded).");
+    }
+
+    @Override
+    public void onDisable() {
+        saveData();
+    }
+
+    private void loadSettings() {
+        reloadConfig();
+        this.currencySymbol = getConfig().getString("currency-symbol", "\u26C3");
+        this.shopTax = Math.max(0.0, Math.min(0.5, getConfig().getDouble("shop-tax", 0.0)));
+        this.blockHopperExtract = getConfig().getBoolean("block-hopper-extract", true);
+    }
+
+    private boolean setupVault() {
+        if (getServer().getPluginManager().getPlugin("Vault") == null) return false;
+        RegisteredServiceProvider<Economy> rsp = getServer().getServicesManager().getRegistration(Economy.class);
+        if (rsp == null) return false;
+        this.economy = rsp.getProvider();
+        return this.economy != null;
+    }
+
+    // -------------------- Shop Creation (SignChangeEvent) --------------------
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onSignChange(SignChangeEvent event) {
+        String line0 = ChatColor.stripColor(event.getLine(0) != null ? event.getLine(0) : "").trim();
+        if (!line0.equalsIgnoreCase("[Shop]")) {
+            return;
+        }
+
+        Player player = event.getPlayer();
+        if (!player.hasPermission("grandlandplayershop.create") && !player.hasPermission("grandlandplayershop.admin")) {
+            player.sendMessage(color("&8[&6Player Shop&8] &cCreating chest shops unlocks at &6Merchant &crank!"));
+            return;
+        }
+
+        Block signBlock = event.getBlock();
+        Block chestBlock = getAttachedChestBlock(signBlock);
+        if (chestBlock == null) {
+            player.sendMessage(color("&8[&6Player Shop&8] &cPlace the &e[Shop] &cwall sign directly on a single or double chest!"));
+            return;
+        }
+
+        // Prevent duplicate shop on same chest (including other half of a double chest)
+        if (findShopForChestBlock(chestBlock) != null) {
+            player.sendMessage(color("&8[&6Player Shop&8] &cThis chest already has a shop sign attached."));
+            return;
+        }
+
+        // Parse amount (Line 2)
+        String amtStr = ChatColor.stripColor(event.getLine(1) != null ? event.getLine(1) : "").trim();
+        int amount;
+        try {
+            amount = Integer.parseInt(amtStr);
+        } catch (NumberFormatException e) {
+            player.sendMessage(color("&8[&6Player Shop&8] &cLine 2 must be the item quantity (e.g. &e1&c, &e16&c, or &e64&c)."));
+            return;
+        }
+        if (amount < 1 || amount > 2304) {
+            player.sendMessage(color("&8[&6Player Shop&8] &cQuantity must be between &e1 &cand &e2304&c."));
+            return;
+        }
+
+        // Parse prices (Line 3): "50" | "B 50" | "S 25" | "B 50 : S 25"
+        String priceStr = ChatColor.stripColor(event.getLine(2) != null ? event.getLine(2) : "").trim();
+        double buyPrice = -1.0;
+        double sellPrice = -1.0;
+
+        Matcher mPlain = PLAIN_NUM.matcher(priceStr);
+        if (mPlain.matches()) {
+            buyPrice = parsePositive(mPlain.group(1));
+        } else {
+            Matcher mb = BUY_PAT.matcher(priceStr);
+            if (mb.find()) buyPrice = parsePositive(mb.group(1));
+            Matcher ms = SELL_PAT.matcher(priceStr);
+            if (ms.find()) sellPrice = parsePositive(ms.group(1));
+        }
+
+        if (buyPrice <= 0.0 && sellPrice <= 0.0) {
+            player.sendMessage(color("&8[&6Player Shop&8] &cLine 3 must be a price: &e50 &7(buy), &eB 50&7, &eS 25&7, or &eB 50 : S 25&c."));
+            return;
+        }
+
+        // Auto-detect item from chest's first non-empty slot (if stocked)
+        ItemStack template = null;
+        if (chestBlock.getState() instanceof Chest chest) {
+            Inventory inv = chest.getInventory();
+            for (ItemStack it : inv.getContents()) {
+                if (it != null && it.getType() != Material.AIR) {
+                    template = it.clone();
+                    template.setAmount(1);
+                    break;
+                }
+            }
+        }
+
+        String signKey = locKey(signBlock.getLocation());
+        ShopRecord rec = new ShopRecord(
+            signBlock.getWorld().getName(),
+            signBlock.getX(), signBlock.getY(), signBlock.getZ(),
+            chestBlock.getX(), chestBlock.getY(), chestBlock.getZ(),
+            player.getUniqueId(), player.getName(),
+            amount, round2(buyPrice), round2(sellPrice), template
+        );
+        shops.put(signKey, rec);
+        indexChestHalves(chestBlock, signKey);
+        saveData();
+
+        // Format sign lines cleanly
+        String[] formatted = formatSignLines(rec, chestBlock);
+        for (int i = 0; i < 4; i++) {
+            event.setLine(i, formatted[i]);
+        }
+
+        if (template == null) {
+            player.sendMessage(color("&8[&6Player Shop&8] &aShop sign created! &eNow right-click the sign while holding the item you want to trade &7(or stock the chest and click the sign)."));
+        } else {
+            player.sendMessage(color("&8[&6Player Shop&8] &aShop created for &e" + amount + "x " + friendlyItemName(template)
+                + " &7(" + describePrices(rec) + ")!"));
+        }
+    }
+
+    // -------------------- Customer & Owner Sign Interaction --------------------
+
+    // Note: ignoreCancelled is FALSE intentionally so customers can click [Shop] signs
+    // inside protected GriefDefender claims & rented admin shop stalls while the chest stays locked!
+    @EventHandler(priority = EventPriority.HIGH)
+    public void onPlayerInteract(PlayerInteractEvent event) {
+        if (event.getHand() != EquipmentSlot.HAND) return;
+        Action action = event.getAction();
+        if (action != Action.RIGHT_CLICK_BLOCK && action != Action.LEFT_CLICK_BLOCK) return;
+
+        Block clicked = event.getClickedBlock();
+        if (clicked == null || !(clicked.getState() instanceof Sign)) return;
+
+        String signKey = locKey(clicked.getLocation());
+        ShopRecord rec = shops.get(signKey);
+        if (rec == null) return;
+
+        Player player = event.getPlayer();
+        boolean isOwner = rec.owner.equals(player.getUniqueId());
+        boolean isAdmin = player.hasPermission("grandlandplayershop.admin");
+
+        // Allow owner/admin to break sign on left-click
+        if (action == Action.LEFT_CLICK_BLOCK && (isOwner || isAdmin) && player.isSneaking()) {
+            return;
+        }
+
+        // Cancel sign editing GUI & allow our trade handler to run even in protected claims
+        event.setUseInteractedBlock(Event.Result.DENY);
+        event.setCancelled(true);
+
+        Block chestBlock = getShopChestBlock(rec);
+        if (chestBlock == null || !(chestBlock.getState() instanceof Chest chest)) {
+            player.sendMessage(color("&8[&6Player Shop&8] &cThe chest for this shop is missing!"));
+            return;
+        }
+
+        // Owner binding an unbound shop item
+        if (rec.item == null) {
+            if (!isOwner && !isAdmin) {
+                player.sendMessage(color("&8[&6Player Shop&8] &eThis shop hasn't been stocked with an item yet."));
+                return;
+            }
+            ItemStack hand = player.getInventory().getItemInMainHand();
+            ItemStack chosen = null;
+            if (hand != null && hand.getType() != Material.AIR) {
+                chosen = hand.clone();
+                chosen.setAmount(1);
+            } else {
+                for (ItemStack it : chest.getInventory().getContents()) {
+                    if (it != null && it.getType() != Material.AIR) {
+                        chosen = it.clone();
+                        chosen.setAmount(1);
+                        break;
+                    }
+                }
+            }
+            if (chosen == null) {
+                player.sendMessage(color("&8[&6Player Shop&8] &eHold the item you want to trade (or place it in the chest) and right-click the sign!"));
+                return;
+            }
+            rec.item = chosen;
+            saveData();
+            refreshSign(clicked, rec, chestBlock);
+            player.sendMessage(color("&8[&6Player Shop&8] &aShop bound to &e" + friendlyItemName(chosen) + "&a!"));
+            return;
+        }
+
+        // Shift + Right-Click previews exact item details (enchantments/lore/stock) for anyone
+        if (action == Action.RIGHT_CLICK_BLOCK && player.isSneaking()) {
+            sendShopPreview(player, rec, chest.getInventory());
+            return;
+        }
+
+        // Owner clicking their own sign gets status/stock readout
+        if (isOwner) {
+            sendShopPreview(player, rec, chest.getInventory());
+            return;
+        }
+
+        if (!player.hasPermission("grandlandplayershop.use") && !isAdmin) {
+            player.sendMessage(color("&cYou don't have permission to use player shops."));
+            return;
+        }
+
+        // Decide BUY vs SELL based on click & shop mode
+        boolean canBuy = rec.buyPrice > 0.0;
+        boolean canSell = rec.sellPrice > 0.0;
+
+        if (canBuy && canSell) {
+            if (action == Action.RIGHT_CLICK_BLOCK) {
+                processBuy(player, rec, chest, clicked, chestBlock);
+            } else {
+                processSell(player, rec, chest, clicked, chestBlock);
+            }
+        } else if (canBuy) {
+            if (action == Action.RIGHT_CLICK_BLOCK) {
+                processBuy(player, rec, chest, clicked, chestBlock);
+            } else {
+                sendShopPreview(player, rec, chest.getInventory());
+            }
+        } else if (canSell) {
+            if (action == Action.RIGHT_CLICK_BLOCK || action == Action.LEFT_CLICK_BLOCK) {
+                processSell(player, rec, chest, clicked, chestBlock);
+            }
+        }
+    }
+
+    private void processBuy(Player buyer, ShopRecord rec, Chest chest, Block signBlock, Block chestBlock) {
+        Inventory chestInv = chest.getInventory();
+        int stock = countMatching(chestInv, rec.item);
+        if (stock < rec.amount) {
+            buyer.sendMessage(color("&8[&6Player Shop&8] &cThis shop is out of stock! &7(Needs " + rec.amount + ", has " + stock + ")"));
+            refreshSign(signBlock, rec, chestBlock);
+            return;
+        }
+
+        if (!hasSpaceFor(buyer.getInventory(), rec.item, rec.amount)) {
+            buyer.sendMessage(color("&8[&6Player Shop&8] &cYour inventory doesn't have enough space for &e" + rec.amount + "x " + friendlyItemName(rec.item) + "&c."));
+            return;
+        }
+
+        if (!economy.has(buyer, rec.buyPrice)) {
+            buyer.sendMessage(color("&8[&6Player Shop&8] &cYou need &e" + formatMoney(rec.buyPrice) + " &cto buy this."));
+            return;
+        }
+
+        EconomyResponse withdraw = economy.withdrawPlayer(buyer, rec.buyPrice);
+        if (!withdraw.transactionSuccess()) {
+            buyer.sendMessage(color("&cPayment failed: " + withdraw.errorMessage));
+            return;
+        }
+
+        double ownerGets = round2(rec.buyPrice * (1.0 - shopTax));
+        OfflinePlayer owner = Bukkit.getOfflinePlayer(rec.owner);
+        EconomyResponse deposit = economy.depositPlayer(owner, ownerGets);
+        if (!deposit.transactionSuccess()) {
+            economy.depositPlayer(buyer, rec.buyPrice); // refund
+            buyer.sendMessage(color("&cTransaction failed — your payment was refunded."));
+            return;
+        }
+
+        // Transfer exact items from chest -> buyer
+        removeMatching(chestInv, rec.item, rec.amount);
+        giveItems(buyer, rec.item, rec.amount);
+
+        rec.totalTrades++;
+        rec.totalVolume = round2(rec.totalVolume + rec.buyPrice);
+        refreshSign(signBlock, rec, chestBlock);
+
+        buyer.playSound(buyer.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.7f, 1.3f);
+        buyer.sendMessage(color("&8[&6Player Shop&8] &aBought &e" + rec.amount + "x " + friendlyItemName(rec.item)
+            + " &afrom &e" + rec.ownerName + " &afor &e" + formatMoney(rec.buyPrice) + "&a."));
+
+        notifyOwner(rec.owner, "&8[&6Player Shop&8] &e" + buyer.getName() + " &abought &e" + rec.amount
+            + "x " + friendlyItemName(rec.item) + " &afor &e+" + formatMoney(ownerGets) + "&a!", ownerGets, rec.amount, true);
+        saveData();
+    }
+
+    private void processSell(Player seller, ShopRecord rec, Chest chest, Block signBlock, Block chestBlock) {
+        int has = countMatching(seller.getInventory(), rec.item);
+        if (has < rec.amount) {
+            seller.sendMessage(color("&8[&6Player Shop&8] &cYou need at least &e" + rec.amount + "x " + friendlyItemName(rec.item) + " &cto sell here."));
+            return;
+        }
+
+        Inventory chestInv = chest.getInventory();
+        if (!hasSpaceFor(chestInv, rec.item, rec.amount)) {
+            seller.sendMessage(color("&8[&6Player Shop&8] &cThis shop chest is full!"));
+            return;
+        }
+
+        OfflinePlayer owner = Bukkit.getOfflinePlayer(rec.owner);
+        if (!economy.has(owner, rec.sellPrice)) {
+            seller.sendMessage(color("&8[&6Player Shop&8] &e" + rec.ownerName + " &cdoesn't have enough funds to buy right now."));
+            return;
+        }
+
+        EconomyResponse withdraw = economy.withdrawPlayer(owner, rec.sellPrice);
+        if (!withdraw.transactionSuccess()) {
+            seller.sendMessage(color("&cTransaction failed: shop owner could not be charged."));
+            return;
+        }
+
+        double sellerGets = round2(rec.sellPrice * (1.0 - shopTax));
+        EconomyResponse deposit = economy.depositPlayer(seller, sellerGets);
+        if (!deposit.transactionSuccess()) {
+            economy.depositPlayer(owner, rec.sellPrice); // refund
+            seller.sendMessage(color("&cTransaction failed — please try again."));
+            return;
+        }
+
+        // Transfer exact items from seller -> chest
+        removeMatching(seller.getInventory(), rec.item, rec.amount);
+        addItems(chestInv, rec.item, rec.amount);
+
+        rec.totalTrades++;
+        rec.totalVolume = round2(rec.totalVolume + rec.sellPrice);
+        refreshSign(signBlock, rec, chestBlock);
+
+        seller.playSound(seller.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.7f, 1.3f);
+        seller.sendMessage(color("&8[&6Player Shop&8] &aSold &e" + rec.amount + "x " + friendlyItemName(rec.item)
+            + " &ato &e" + rec.ownerName + " &afor &e+" + formatMoney(sellerGets) + "&a."));
+
+        notifyOwner(rec.owner, "&8[&6Player Shop&8] &e" + seller.getName() + " &esold &e" + rec.amount
+            + "x " + friendlyItemName(rec.item) + " &eto your shop for &c-" + formatMoney(rec.sellPrice) + "&e.", -rec.sellPrice, rec.amount, false);
+        saveData();
+    }
+
+    private void notifyOwner(UUID ownerId, String onlineMsg, double deltaMoney, int items, boolean isSale) {
+        Player online = Bukkit.getPlayer(ownerId);
+        if (online != null && online.isOnline()) {
+            online.sendMessage(color(onlineMsg));
+        } else {
+            OfflineSummary sum = pendingSummaries.computeIfAbsent(ownerId, k -> new OfflineSummary());
+            if (isSale) {
+                sum.earned = round2(sum.earned + deltaMoney);
+                sum.itemsSold += items;
+            } else {
+                sum.spent = round2(sum.spent + Math.abs(deltaMoney));
+                sum.itemsBought += items;
+            }
+        }
+    }
+
+    private void sendShopPreview(Player player, ShopRecord rec, Inventory chestInv) {
+        int stock = countMatching(chestInv, rec.item);
+        player.sendMessage(color("&8&m-----------------------------------------------------"));
+        player.sendMessage(color("&6&lPlayer Shop &7by &e" + rec.ownerName));
+        player.sendMessage(color("&7\u2022 Item: &f" + rec.amount + "x " + friendlyItemName(rec.item)));
+        if (rec.item.hasItemMeta()) {
+            ItemMeta meta = rec.item.getItemMeta();
+            if (meta != null && meta.hasEnchants()) {
+                List<String> ench = new ArrayList<>();
+                for (Map.Entry<Enchantment, Integer> e : meta.getEnchants().entrySet()) {
+                    String enchName = e.getKey().getName();
+                    if (enchName != null) {
+                        ench.add(enchName.toLowerCase(Locale.ROOT).replace('_', ' ') + " " + e.getValue());
+                    }
+                }
+                player.sendMessage(color("&7\u2022 Enchants: &d" + String.join(", ", ench)));
+            }
+            if (meta != null && meta.hasLore() && meta.getLore() != null) {
+                for (String l : meta.getLore()) {
+                    player.sendMessage(color("  &8| &7" + ChatColor.stripColor(l)));
+                }
+            }
+        }
+        player.sendMessage(color("&7\u2022 Price: " + describePrices(rec) + " &8| &7Stock: &e" + stock));
+        if (rec.buyPrice > 0 && rec.sellPrice > 0) {
+            player.sendMessage(color("&7Right-Click sign to &aBuy&7, Left-Click sign to &eSell&7."));
+        } else if (rec.buyPrice > 0) {
+            player.sendMessage(color("&7Right-Click sign to &aBuy&7."));
+        } else {
+            player.sendMessage(color("&7Click sign to &eSell&7."));
+        }
+        player.sendMessage(color("&8&m-----------------------------------------------------"));
+    }
+
+    // -------------------- Protection & Cleanup Events --------------------
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onPlayerJoin(PlayerJoinEvent event) {
+        Player p = event.getPlayer();
+        OfflineSummary sum = pendingSummaries.remove(p.getUniqueId());
+        if (sum == null) return;
+        saveData();
+        Bukkit.getScheduler().runTaskLater(this, () -> {
+            if (!p.isOnline()) return;
+            if (sum.itemsSold > 0) {
+                p.sendMessage(color("&8[&6Player Shop&8] &aWhile you were away, your shops sold &e"
+                    + sum.itemsSold + " &aitem(s) for &e+" + formatMoney(sum.earned) + "&a!"));
+            }
+            if (sum.itemsBought > 0) {
+                p.sendMessage(color("&8[&6Player Shop&8] &eWhile you were away, your shops bought &e"
+                    + sum.itemsBought + " &eitem(s) for &c-" + formatMoney(sum.spent) + "&e."));
+            }
+        }, 50L);
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onBlockBreak(BlockBreakEvent event) {
+        Block block = event.getBlock();
+        Player player = event.getPlayer();
+        boolean isAdmin = player.hasPermission("grandlandplayershop.admin");
+
+        String loc = locKey(block.getLocation());
+        // Case 1: Breaking a shop sign
+        ShopRecord signShop = shops.get(loc);
+        if (signShop != null) {
+            if (!signShop.owner.equals(player.getUniqueId()) && !isAdmin) {
+                event.setCancelled(true);
+                player.sendMessage(color("&8[&6Player Shop&8] &cOnly &e" + signShop.ownerName + " &cor an Admin can break this shop sign."));
+                return;
+            }
+            removeShop(loc);
+            player.sendMessage(color("&8[&6Player Shop&8] &eShop removed."));
+            return;
+        }
+
+        // Case 2: Breaking a shop chest (either half of a double chest)
+        ShopRecord chestShop = findShopForChestBlock(block);
+        if (chestShop != null) {
+            if (!chestShop.owner.equals(player.getUniqueId()) && !isAdmin) {
+                event.setCancelled(true);
+                player.sendMessage(color("&8[&6Player Shop&8] &cOnly &e" + chestShop.ownerName + " &cor an Admin can break this shop chest."));
+                return;
+            }
+            String sKey = locKey(chestShop.world, chestShop.signX, chestShop.signY, chestShop.signZ);
+            removeShop(sKey);
+            player.sendMessage(color("&8[&6Player Shop&8] &eShop removed."));
+        }
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onEntityExplode(EntityExplodeEvent event) {
+        event.blockList().removeIf(this::isProtectedShopBlock);
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onBlockExplode(BlockExplodeEvent event) {
+        event.blockList().removeIf(this::isProtectedShopBlock);
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onHopperMove(InventoryMoveItemEvent event) {
+        if (!blockHopperExtract) return;
+        InventoryHolder src = event.getSource().getHolder();
+        if (src instanceof Chest c) {
+            if (findShopForChestBlock(c.getBlock()) != null) {
+                event.setCancelled(true);
+            }
+        } else if (src instanceof DoubleChest dc) {
+            if (dc.getLeftSide() instanceof Chest left && findShopForChestBlock(left.getBlock()) != null) {
+                event.setCancelled(true);
+            }
+        }
+    }
+
+    private boolean isProtectedShopBlock(Block b) {
+        String key = locKey(b.getLocation());
+        if (shops.containsKey(key)) return true;
+        return findShopForChestBlock(b) != null;
+    }
+
+    // -------------------- Commands --------------------
+
+    @Override
+    public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
+        String sub = args.length == 0 ? "help" : args[0].toLowerCase(Locale.ROOT);
+        if (sub.equals("reload")) {
+            if (!sender.hasPermission("grandlandplayershop.admin")) {
+                sender.sendMessage(color("&cNo permission."));
+                return true;
+            }
+            loadSettings();
+            sender.sendMessage(color("&8[&6Player Shop&8] &aReloaded config (tax=" + Math.round(shopTax * 100) + "%)."));
+            return true;
+        }
+        if (sub.equals("list") && sender instanceof Player p) {
+            List<ShopRecord> mine = new ArrayList<>();
+            for (ShopRecord r : shops.values()) {
+                if (r.owner.equals(p.getUniqueId())) mine.add(r);
+            }
+            if (mine.isEmpty()) {
+                p.sendMessage(color("&8[&6Player Shop&8] &7You don't have any chest shops yet."));
+                return true;
+            }
+            p.sendMessage(color("&6&lYour Chest Shops &7(" + mine.size() + "):"));
+            int i = 1;
+            for (ShopRecord r : mine) {
+                String item = r.item != null ? (r.amount + "x " + friendlyItemName(r.item)) : "Unbound";
+                p.sendMessage(color("&7" + (i++) + ". &e" + item + " &7(" + describePrices(r) + ") &8@ " + r.world + " (" + r.signX + ", " + r.signY + ", " + r.signZ + ")"));
+            }
+            return true;
+        }
+
+        sender.sendMessage(color("&8&m-----------------------------------------------------"));
+        sender.sendMessage(color("&6&lGrand Land Player Chest Shops &7(Merchant+ to create, anyone can buy/sell)"));
+        sender.sendMessage(color("&7Place a &eWall Sign &7on any single or double chest (works in claims & rented stalls!):"));
+        sender.sendMessage(color("&7  Line 1: &e[Shop]"));
+        sender.sendMessage(color("&7  Line 2: &e<amount> &7(e.g. &f1&7, &f16&7, &f64&7)"));
+        sender.sendMessage(color("&7  Line 3: &e<price> &7(e.g. &f50&7, &fB 50&7, &fS 25&7, or &fB 50 : S 25&7)"));
+        sender.sendMessage(color("&7  Line 4: &8(leave blank — auto-detects item in chest or click with item!)"));
+        sender.sendMessage(color("&7\u2022 &aRight-Click &7sign to Buy &8| &eLeft-Click &7to Sell &8| &bShift+Right-Click &7to Preview item"));
+        sender.sendMessage(color("&7\u2022 &e/pshop list &7— List your chest shops"));
+        sender.sendMessage(color("&8&m-----------------------------------------------------"));
+        return true;
+    }
+
+    @Override
+    public List<String> onTabComplete(CommandSender sender, Command command, String alias, String[] args) {
+        if (args.length == 1) {
+            List<String> opts = new ArrayList<>(Arrays.asList("help", "list"));
+            if (sender.hasPermission("grandlandplayershop.admin")) opts.add("reload");
+            String pre = args[0].toLowerCase(Locale.ROOT);
+            opts.removeIf(s -> !s.startsWith(pre));
+            return opts;
+        }
+        return Collections.emptyList();
+    }
+
+    // -------------------- Chest, Sign & Inventory Helpers --------------------
+
+    private static Block getAttachedChestBlock(Block signBlock) {
+        BlockData data = signBlock.getBlockData();
+        if (!(data instanceof WallSign wallSign)) return null;
+        BlockFace attachedFace = wallSign.getFacing().getOppositeFace();
+        Block attached = signBlock.getRelative(attachedFace);
+        return (attached.getType() == Material.CHEST || attached.getType() == Material.TRAPPED_CHEST) ? attached : null;
+    }
+
+    private Block getShopChestBlock(ShopRecord rec) {
+        World w = Bukkit.getWorld(rec.world);
+        if (w == null) return null;
+        return w.getBlockAt(rec.chestX, rec.chestY, rec.chestZ);
+    }
+
+    private ShopRecord findShopForChestBlock(Block chestBlock) {
+        String direct = chestToSign.get(locKey(chestBlock.getLocation()));
+        if (direct != null) return shops.get(direct);
+
+        if (chestBlock.getState() instanceof Chest chest) {
+            InventoryHolder holder = chest.getInventory().getHolder();
+            if (holder instanceof DoubleChest dc) {
+                if (dc.getLeftSide() instanceof Chest l) {
+                    String k = chestToSign.get(locKey(l.getBlock().getLocation()));
+                    if (k != null) return shops.get(k);
+                }
+                if (dc.getRightSide() instanceof Chest r) {
+                    String k = chestToSign.get(locKey(r.getBlock().getLocation()));
+                    if (k != null) return shops.get(k);
+                }
+            }
+        }
+        return null;
+    }
+
+    private void indexChestHalves(Block chestBlock, String signKey) {
+        chestToSign.put(locKey(chestBlock.getLocation()), signKey);
+        if (chestBlock.getState() instanceof Chest chest) {
+            InventoryHolder holder = chest.getInventory().getHolder();
+            if (holder instanceof DoubleChest dc) {
+                if (dc.getLeftSide() instanceof Chest l) chestToSign.put(locKey(l.getBlock().getLocation()), signKey);
+                if (dc.getRightSide() instanceof Chest r) chestToSign.put(locKey(r.getBlock().getLocation()), signKey);
+            }
+        }
+    }
+
+    private void removeShop(String signKey) {
+        shops.remove(signKey);
+        chestToSign.values().removeIf(v -> v.equals(signKey));
+        saveData();
+    }
+
+    private void refreshSign(Block signBlock, ShopRecord rec, Block chestBlock) {
+        if (!(signBlock.getState() instanceof Sign sign)) return;
+        String[] lines = formatSignLines(rec, chestBlock);
+        for (int i = 0; i < 4; i++) {
+            sign.setLine(i, lines[i]);
+        }
+        sign.update(true, false);
+    }
+
+    private String[] formatSignLines(ShopRecord rec, Block chestBlock) {
+        boolean outOfStock = false;
+        if (rec.item != null && rec.buyPrice > 0.0 && chestBlock != null && chestBlock.getState() instanceof Chest c) {
+            outOfStock = countMatching(c.getInventory(), rec.item) < rec.amount;
+        }
+        String l1 = color(outOfStock ? "&c[Out of Stock]" : "&2[Shop]");
+        String l2 = color("&f" + rec.ownerName);
+        String l3;
+        if (rec.buyPrice > 0 && rec.sellPrice > 0) {
+            l3 = color("&aB " + shortMoney(rec.buyPrice) + " &8| &eS " + shortMoney(rec.sellPrice));
+        } else if (rec.buyPrice > 0) {
+            l3 = color("&aBuy " + shortMoney(rec.buyPrice));
+        } else {
+            l3 = color("&eSell " + shortMoney(rec.sellPrice));
+        }
+        String itemLabel = rec.item == null ? "&7(Click w/ Item)" : ("&b" + rec.amount + "x " + truncate(friendlyItemName(rec.item), 13));
+        return new String[]{ l1, l2, l3, color(itemLabel) };
+    }
+
+    private String describePrices(ShopRecord rec) {
+        if (rec.buyPrice > 0 && rec.sellPrice > 0) {
+            return color("&aBuy " + formatMoney(rec.buyPrice) + " &8| &eSell " + formatMoney(rec.sellPrice));
+        } else if (rec.buyPrice > 0) {
+            return color("&aBuy " + formatMoney(rec.buyPrice));
+        }
+        return color("&eSell " + formatMoney(rec.sellPrice));
+    }
+
+    private static int countMatching(Inventory inv, ItemStack template) {
+        int total = 0;
+        for (ItemStack it : inv.getContents()) {
+            if (it != null && it.isSimilar(template)) {
+                total += it.getAmount();
+            }
+        }
+        return total;
+    }
+
+    private static boolean hasSpaceFor(Inventory inv, ItemStack template, int amount) {
+        int maxStack = template.getMaxStackSize();
+        int remaining = amount;
+        for (ItemStack it : inv.getStorageContents()) {
+            if (it == null || it.getType() == Material.AIR) {
+                remaining -= maxStack;
+            } else if (it.isSimilar(template)) {
+                remaining -= Math.max(0, maxStack - it.getAmount());
+            }
+            if (remaining <= 0) return true;
+        }
+        return false;
+    }
+
+    private static void removeMatching(Inventory inv, ItemStack template, int amount) {
+        int remaining = amount;
+        for (int i = 0; i < inv.getSize() && remaining > 0; i++) {
+            ItemStack it = inv.getItem(i);
+            if (it != null && it.isSimilar(template)) {
+                int take = Math.min(remaining, it.getAmount());
+                if (take >= it.getAmount()) {
+                    inv.setItem(i, null);
+                } else {
+                    it.setAmount(it.getAmount() - take);
+                    inv.setItem(i, it);
+                }
+                remaining -= take;
+            }
+        }
+    }
+
+    private static void addItems(Inventory inv, ItemStack template, int amount) {
+        int maxStack = template.getMaxStackSize();
+        int remaining = amount;
+        while (remaining > 0) {
+            int give = Math.min(maxStack, remaining);
+            ItemStack stack = template.clone();
+            stack.setAmount(give);
+            inv.addItem(stack);
+            remaining -= give;
+        }
+    }
+
+    private static void giveItems(Player player, ItemStack template, int amount) {
+        int maxStack = template.getMaxStackSize();
+        int remaining = amount;
+        while (remaining > 0) {
+            int give = Math.min(maxStack, remaining);
+            ItemStack stack = template.clone();
+            stack.setAmount(give);
+            Map<Integer, ItemStack> overflow = player.getInventory().addItem(stack);
+            for (ItemStack left : overflow.values()) {
+                player.getWorld().dropItemNaturally(player.getLocation(), left);
+            }
+            remaining -= give;
+        }
+    }
+
+    // -------------------- Persistence --------------------
+
+    private void loadData() {
+        shops.clear();
+        chestToSign.clear();
+        pendingSummaries.clear();
+        if (!dataFile.exists()) return;
+
+        YamlConfiguration yml = YamlConfiguration.loadConfiguration(dataFile);
+        ConfigurationSection sec = yml.getConfigurationSection("shops");
+        if (sec != null) {
+            for (String key : sec.getKeys(false)) {
+                ConfigurationSection c = sec.getConfigurationSection(key);
+                if (c == null) continue;
+                try {
+                    ShopRecord rec = new ShopRecord(
+                        c.getString("world", "world"),
+                        c.getInt("sign-x"), c.getInt("sign-y"), c.getInt("sign-z"),
+                        c.getInt("chest-x"), c.getInt("chest-y"), c.getInt("chest-z"),
+                        UUID.fromString(c.getString("owner", "")),
+                        c.getString("owner-name", "Unknown"),
+                        c.getInt("amount", 1),
+                        c.getDouble("buy-price", -1.0),
+                        c.getDouble("sell-price", -1.0),
+                        c.getItemStack("item")
+                    );
+                    rec.totalTrades = c.getLong("total-trades", 0L);
+                    rec.totalVolume = c.getDouble("total-volume", 0.0);
+                    shops.put(key, rec);
+                    chestToSign.put(locKey(rec.world, rec.chestX, rec.chestY, rec.chestZ), key);
+                } catch (Exception e) {
+                    getLogger().warning("Skipping malformed shop '" + key + "': " + e.getMessage());
+                }
+            }
+        }
+
+        ConfigurationSection sumSec = yml.getConfigurationSection("pending-summaries");
+        if (sumSec != null) {
+            for (String u : sumSec.getKeys(false)) {
+                ConfigurationSection s = sumSec.getConfigurationSection(u);
+                if (s == null) continue;
+                try {
+                    OfflineSummary os = new OfflineSummary();
+                    os.earned = s.getDouble("earned", 0.0);
+                    os.spent = s.getDouble("spent", 0.0);
+                    os.itemsSold = s.getInt("items-sold", 0);
+                    os.itemsBought = s.getInt("items-bought", 0);
+                    pendingSummaries.put(UUID.fromString(u), os);
+                } catch (Exception ignored) {
+                }
+            }
+        }
+    }
+
+    private void saveData() {
+        YamlConfiguration yml = new YamlConfiguration();
+        for (Map.Entry<String, ShopRecord> entry : shops.entrySet()) {
+            String base = "shops." + entry.getKey() + ".";
+            ShopRecord r = entry.getValue();
+            yml.set(base + "world", r.world);
+            yml.set(base + "sign-x", r.signX);
+            yml.set(base + "sign-y", r.signY);
+            yml.set(base + "sign-z", r.signZ);
+            yml.set(base + "chest-x", r.chestX);
+            yml.set(base + "chest-y", r.chestY);
+            yml.set(base + "chest-z", r.chestZ);
+            yml.set(base + "owner", r.owner.toString());
+            yml.set(base + "owner-name", r.ownerName);
+            yml.set(base + "amount", r.amount);
+            yml.set(base + "buy-price", r.buyPrice);
+            yml.set(base + "sell-price", r.sellPrice);
+            yml.set(base + "item", r.item);
+            yml.set(base + "total-trades", r.totalTrades);
+            yml.set(base + "total-volume", r.totalVolume);
+        }
+        for (Map.Entry<UUID, OfflineSummary> entry : pendingSummaries.entrySet()) {
+            String base = "pending-summaries." + entry.getKey() + ".";
+            OfflineSummary os = entry.getValue();
+            yml.set(base + "earned", os.earned);
+            yml.set(base + "spent", os.spent);
+            yml.set(base + "items-sold", os.itemsSold);
+            yml.set(base + "items-bought", os.itemsBought);
+        }
+        try {
+            if (!getDataFolder().exists()) getDataFolder().mkdirs();
+            yml.save(dataFile);
+        } catch (IOException e) {
+            getLogger().severe("Failed to save shops.yml: " + e.getMessage());
+        }
+    }
+
+    // -------------------- Formatting Utilities --------------------
+
+    private static double parsePositive(String s) {
+        try {
+            double v = Double.parseDouble(s);
+            return v > 0.0 && Double.isFinite(v) ? v : -1.0;
+        } catch (NumberFormatException e) {
+            return -1.0;
+        }
+    }
+
+    private static String friendlyItemName(ItemStack item) {
+        if (item.hasItemMeta()) {
+            ItemMeta meta = item.getItemMeta();
+            if (meta != null && meta.hasDisplayName()) {
+                return ChatColor.stripColor(meta.getDisplayName());
+            }
+        }
+        String raw = item.getType().name().toLowerCase(Locale.ROOT).replace('_', ' ');
+        String[] parts = raw.split(" ");
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < parts.length; i++) {
+            if (parts[i].isEmpty()) continue;
+            if (sb.length() > 0) sb.append(' ');
+            sb.append(Character.toUpperCase(parts[i].charAt(0))).append(parts[i].substring(1));
+        }
+        return sb.toString();
+    }
+
+    private static String truncate(String s, int max) {
+        return s.length() <= max ? s : s.substring(0, max - 1) + "\u2026";
+    }
+
+    private String formatMoney(double amount) {
+        return currencySymbol + String.format(Locale.US, "%,.2f", amount);
+    }
+
+    private String shortMoney(double amount) {
+        if (amount == Math.floor(amount)) {
+            return currencySymbol + String.format(Locale.US, "%,.0f", amount);
+        }
+        return currencySymbol + String.format(Locale.US, "%,.2f", amount);
+    }
+
+    private static String locKey(Location loc) {
+        return locKey(loc.getWorld().getName(), loc.getBlockX(), loc.getBlockY(), loc.getBlockZ());
+    }
+
+    private static String locKey(String world, int x, int y, int z) {
+        return world + "_" + x + "_" + y + "_" + z;
+    }
+
+    private static double round2(double v) {
+        return Math.round(v * 100.0) / 100.0;
+    }
+
+    private static String color(String s) {
+        return ChatColor.translateAlternateColorCodes('&', s);
+    }
+
+    private static final class ShopRecord {
+        final String world;
+        final int signX, signY, signZ;
+        final int chestX, chestY, chestZ;
+        final UUID owner;
+        final String ownerName;
+        final int amount;
+        final double buyPrice;
+        final double sellPrice;
+        ItemStack item;
+        long totalTrades;
+        double totalVolume;
+
+        ShopRecord(String world, int signX, int signY, int signZ, int chestX, int chestY, int chestZ,
+                   UUID owner, String ownerName, int amount, double buyPrice, double sellPrice, ItemStack item) {
+            this.world = world;
+            this.signX = signX;
+            this.signY = signY;
+            this.signZ = signZ;
+            this.chestX = chestX;
+            this.chestY = chestY;
+            this.chestZ = chestZ;
+            this.owner = owner;
+            this.ownerName = ownerName;
+            this.amount = amount;
+            this.buyPrice = buyPrice;
+            this.sellPrice = sellPrice;
+            this.item = item;
+        }
+    }
+
+    private static final class OfflineSummary {
+        double earned;
+        double spent;
+        int itemsSold;
+        int itemsBought;
+    }
+}
