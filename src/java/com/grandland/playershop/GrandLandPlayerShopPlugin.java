@@ -167,18 +167,9 @@ public final class GrandLandPlayerShopPlugin extends JavaPlugin implements Liste
 
         // Parse prices (Line 3): "50" | "B 50" | "S 25" | "B 50 : S 25"
         String priceStr = ChatColor.stripColor(event.getLine(2) != null ? event.getLine(2) : "").trim();
-        double buyPrice = -1.0;
-        double sellPrice = -1.0;
-
-        Matcher mPlain = PLAIN_NUM.matcher(priceStr);
-        if (mPlain.matches()) {
-            buyPrice = parsePositive(mPlain.group(1));
-        } else {
-            Matcher mb = BUY_PAT.matcher(priceStr);
-            if (mb.find()) buyPrice = parsePositive(mb.group(1));
-            Matcher ms = SELL_PAT.matcher(priceStr);
-            if (ms.find()) sellPrice = parsePositive(ms.group(1));
-        }
+        double[] parsedPrices = parsePrices(priceStr);
+        double buyPrice = parsedPrices[0];
+        double sellPrice = parsedPrices[1];
 
         if (buyPrice <= 0.0 && sellPrice <= 0.0) {
             player.sendMessage(color("&8[&6Player Shop&8] &cLine 3 must be a price: &e50 &7(buy), &eB 50&7, &eS 25&7, or &eB 50 : S 25&c."));
@@ -245,8 +236,8 @@ public final class GrandLandPlayerShopPlugin extends JavaPlugin implements Liste
         boolean isOwner = rec.owner.equals(player.getUniqueId());
         boolean isAdmin = player.hasPermission("grandlandplayershop.admin");
 
-        // Allow owner/admin to break sign on left-click
-        if (action == Action.LEFT_CLICK_BLOCK && (isOwner || isAdmin) && player.isSneaking()) {
+        // Allow owner/admin to break sign on normal left-click
+        if (action == Action.LEFT_CLICK_BLOCK && (isOwner || isAdmin)) {
             return;
         }
 
@@ -582,6 +573,83 @@ public final class GrandLandPlayerShopPlugin extends JavaPlugin implements Liste
             sender.sendMessage(color("&8[&6Player Shop&8] &aReloaded config (tax=" + Math.round(shopTax * 100) + "%)."));
             return true;
         }
+        if (sub.equals("info") && sender instanceof Player p) {
+            Block target = p.getTargetBlockExact(6);
+            if (target == null || !shops.containsKey(locKey(target.getLocation()))) {
+                p.sendMessage(color("&8[&6Player Shop&8] &cLook directly at a [Shop] sign within 6 blocks."));
+                return true;
+            }
+            ShopRecord rec = shops.get(locKey(target.getLocation()));
+            Block chestBlock = getShopChestBlock(rec);
+            if (chestBlock != null && chestBlock.getState() instanceof Chest chest && rec.item != null) {
+                sendShopPreview(p, rec, chest.getInventory());
+            } else {
+                p.sendMessage(color("&8[&6Player Shop&8] &eUnbound shop owned by " + rec.ownerName + "."));
+            }
+            return true;
+        }
+        if (sub.equals("price") && sender instanceof Player p) {
+            if (args.length < 2) {
+                p.sendMessage(color("&8[&6Player Shop&8] &eUsage: /pshop price <50 | B 50 | S 25 | B 50 : S 25>"));
+                return true;
+            }
+            Block target = p.getTargetBlockExact(6);
+            if (target == null || !shops.containsKey(locKey(target.getLocation()))) {
+                p.sendMessage(color("&8[&6Player Shop&8] &cLook directly at your [Shop] sign within 6 blocks."));
+                return true;
+            }
+            ShopRecord rec = shops.get(locKey(target.getLocation()));
+            if (!rec.owner.equals(p.getUniqueId()) && !p.hasPermission("grandlandplayershop.admin")) {
+                p.sendMessage(color("&8[&6Player Shop&8] &cOnly the shop owner can edit this shop."));
+                return true;
+            }
+            String priceSpec = String.join(" ", Arrays.copyOfRange(args, 1, args.length));
+            double[] parsed = parsePrices(priceSpec);
+            if (parsed == null || (parsed[0] <= 0.0 && parsed[1] <= 0.0)) {
+                p.sendMessage(color("&8[&6Player Shop&8] &cInvalid price format. Examples: &e50&c, &eB 50&c, &eS 25&c, &eB 50 : S 25"));
+                return true;
+            }
+            rec.buyPrice = parsed[0];
+            rec.sellPrice = parsed[1];
+            saveData();
+            Block chestBlock = getShopChestBlock(rec);
+            if (chestBlock != null) refreshSign(target, rec, chestBlock);
+            p.sendMessage(color("&8[&6Player Shop&8] &aUpdated shop price to " + describePrices(rec) + "&a!"));
+            return true;
+        }
+        if (sub.equals("amount") && sender instanceof Player p) {
+            if (args.length < 2) {
+                p.sendMessage(color("&8[&6Player Shop&8] &eUsage: /pshop amount <1-64>"));
+                return true;
+            }
+            Block target = p.getTargetBlockExact(6);
+            if (target == null || !shops.containsKey(locKey(target.getLocation()))) {
+                p.sendMessage(color("&8[&6Player Shop&8] &cLook directly at your [Shop] sign within 6 blocks."));
+                return true;
+            }
+            ShopRecord rec = shops.get(locKey(target.getLocation()));
+            if (!rec.owner.equals(p.getUniqueId()) && !p.hasPermission("grandlandplayershop.admin")) {
+                p.sendMessage(color("&8[&6Player Shop&8] &cOnly the shop owner can edit this shop."));
+                return true;
+            }
+            int qty;
+            try {
+                qty = Integer.parseInt(args[1].trim());
+            } catch (NumberFormatException ex) {
+                p.sendMessage(color("&8[&6Player Shop&8] &cAmount must be a number between 1 and 64."));
+                return true;
+            }
+            if (qty < 1 || qty > 64) {
+                p.sendMessage(color("&8[&6Player Shop&8] &cAmount must be between 1 and 64."));
+                return true;
+            }
+            rec.amount = qty;
+            saveData();
+            Block chestBlock = getShopChestBlock(rec);
+            if (chestBlock != null) refreshSign(target, rec, chestBlock);
+            p.sendMessage(color("&8[&6Player Shop&8] &aUpdated shop quantity to &e" + qty + "&a!"));
+            return true;
+        }
         if (sub.equals("list") && sender instanceof Player p) {
             List<ShopRecord> mine = new ArrayList<>();
             for (ShopRecord r : shops.values()) {
@@ -608,7 +676,8 @@ public final class GrandLandPlayerShopPlugin extends JavaPlugin implements Liste
         sender.sendMessage(color("&7  Line 3: &e<price> &7(e.g. &f50&7, &fB 50&7, &fS 25&7, or &fB 50 : S 25&7)"));
         sender.sendMessage(color("&7  Line 4: &8(leave blank — auto-detects item in chest or click with item!)"));
         sender.sendMessage(color("&7\u2022 &aRight-Click &7sign to Buy &8| &eLeft-Click &7to Sell &8| &bShift+Right-Click &7to Preview item"));
-        sender.sendMessage(color("&7\u2022 &e/pshop list &7— List your chest shops"));
+        sender.sendMessage(color("&7\u2022 &e/pshop list &7— List your chest shops &8| &e/pshop info &7— Inspect looked-at sign"));
+        sender.sendMessage(color("&7\u2022 &e/pshop price <price> &7/ &e/pshop amount <1-64> &7— Edit looked-at shop without breaking it"));
         sender.sendMessage(color("&8&m-----------------------------------------------------"));
         return true;
     }
@@ -616,7 +685,7 @@ public final class GrandLandPlayerShopPlugin extends JavaPlugin implements Liste
     @Override
     public List<String> onTabComplete(CommandSender sender, Command command, String alias, String[] args) {
         if (args.length == 1) {
-            List<String> opts = new ArrayList<>(Arrays.asList("help", "list"));
+            List<String> opts = new ArrayList<>(Arrays.asList("help", "info", "list", "price", "amount"));
             if (sender.hasPermission("grandlandplayershop.admin")) opts.add("reload");
             String pre = args[0].toLowerCase(Locale.ROOT);
             opts.removeIf(s -> !s.startsWith(pre));
@@ -876,6 +945,21 @@ public final class GrandLandPlayerShopPlugin extends JavaPlugin implements Liste
 
     // -------------------- Formatting Utilities --------------------
 
+    private static double[] parsePrices(String priceStr) {
+        double buyPrice = -1.0;
+        double sellPrice = -1.0;
+        Matcher mPlain = PLAIN_NUM.matcher(priceStr.trim());
+        if (mPlain.matches()) {
+            buyPrice = parsePositive(mPlain.group(1));
+        } else {
+            Matcher mb = BUY_PAT.matcher(priceStr);
+            if (mb.find()) buyPrice = parsePositive(mb.group(1));
+            Matcher ms = SELL_PAT.matcher(priceStr);
+            if (ms.find()) sellPrice = parsePositive(ms.group(1));
+        }
+        return new double[]{ buyPrice, sellPrice };
+    }
+
     private static double parsePositive(String s) {
         try {
             double v = Double.parseDouble(s);
@@ -940,9 +1024,9 @@ public final class GrandLandPlayerShopPlugin extends JavaPlugin implements Liste
         final int chestX, chestY, chestZ;
         final UUID owner;
         final String ownerName;
-        final int amount;
-        final double buyPrice;
-        final double sellPrice;
+        int amount;
+        double buyPrice;
+        double sellPrice;
         ItemStack item;
         long totalTrades;
         double totalVolume;
