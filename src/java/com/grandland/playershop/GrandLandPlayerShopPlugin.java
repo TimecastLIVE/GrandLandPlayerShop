@@ -33,6 +33,7 @@ import org.bukkit.event.block.BlockBreakEvent;
 import org.bukkit.event.block.BlockExplodeEvent;
 import org.bukkit.event.block.SignChangeEvent;
 import org.bukkit.event.entity.EntityExplodeEvent;
+import org.bukkit.event.inventory.InventoryCloseEvent;
 import org.bukkit.event.inventory.InventoryMoveItemEvent;
 import org.bukkit.event.player.PlayerInteractEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
@@ -60,9 +61,9 @@ import java.util.regex.Pattern;
 
 public final class GrandLandPlayerShopPlugin extends JavaPlugin implements Listener, TabCompleter {
 
-    private static final Pattern BUY_PAT = Pattern.compile("(?i)b\\s*[:=]?\\s*([0-9]+(?:\\.[0-9]+)?)");
-    private static final Pattern SELL_PAT = Pattern.compile("(?i)s\\s*[:=]?\\s*([0-9]+(?:\\.[0-9]+)?)");
-    private static final Pattern PLAIN_NUM = Pattern.compile("^\\s*([0-9]+(?:\\.[0-9]+)?)\\s*$");
+    private static final Pattern BUY_PAT = Pattern.compile("(?i)\\bb\\s*[:=]?\\s*([0-9][0-9,]*(?:\\.[0-9]+)?\\s*[km]?)");
+    private static final Pattern SELL_PAT = Pattern.compile("(?i)\\bs\\s*[:=]?\\s*([0-9][0-9,]*(?:\\.[0-9]+)?\\s*[km]?)");
+    private static final Pattern PLAIN_NUM = Pattern.compile("(?i)^\\s*([0-9][0-9,]*(?:\\.[0-9]+)?\\s*[km]?)\\s*$");
 
     private Economy economy;
     private File dataFile;
@@ -154,11 +155,15 @@ public final class GrandLandPlayerShopPlugin extends JavaPlugin implements Liste
         // Parse amount (Line 2)
         String amtStr = ChatColor.stripColor(event.getLine(1) != null ? event.getLine(1) : "").trim();
         int amount;
-        try {
-            amount = Integer.parseInt(amtStr);
-        } catch (NumberFormatException e) {
-            player.sendMessage(color("&8[&6Player Shop&8] &cLine 2 must be the item quantity (e.g. &e1&c, &e16&c, or &e64&c)."));
-            return;
+        if (amtStr.isEmpty()) {
+            amount = 1;
+        } else {
+            try {
+                amount = Integer.parseInt(amtStr);
+            } catch (NumberFormatException e) {
+                player.sendMessage(color("&8[&6Player Shop&8] &cLine 2 must be the item quantity (e.g. &e1&c, &e16&c, or &e64&c; or leave blank for 1)."));
+                return;
+            }
         }
         if (amount < 1 || amount > 2304) {
             player.sendMessage(color("&8[&6Player Shop&8] &cQuantity must be between &e1 &cand &e2304&c."));
@@ -540,17 +545,49 @@ public final class GrandLandPlayerShopPlugin extends JavaPlugin implements Liste
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void onHopperMove(InventoryMoveItemEvent event) {
-        if (!blockHopperExtract) return;
-        InventoryHolder src = event.getSource().getHolder();
-        if (src instanceof Chest c) {
-            if (findShopForChestBlock(c.getBlock()) != null) {
+        if (blockHopperExtract) {
+            InventoryHolder src = event.getSource().getHolder();
+            if (findShopForHolder(src) != null) {
                 event.setCancelled(true);
-            }
-        } else if (src instanceof DoubleChest dc) {
-            if (dc.getLeftSide() instanceof Chest left && findShopForChestBlock(left.getBlock()) != null) {
-                event.setCancelled(true);
+                return;
             }
         }
+        // Refresh shop sign 1 tick after a hopper restocks a shop chest
+        ShopRecord destShop = findShopForHolder(event.getDestination().getHolder());
+        if (destShop != null) {
+            Bukkit.getScheduler().runTask(this, () -> refreshShopSign(destShop));
+        }
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onInventoryClose(InventoryCloseEvent event) {
+        ShopRecord rec = findShopForHolder(event.getInventory().getHolder());
+        if (rec != null) {
+            refreshShopSign(rec);
+        }
+    }
+
+    private ShopRecord findShopForHolder(InventoryHolder holder) {
+        if (holder instanceof Chest c) {
+            return findShopForChestBlock(c.getBlock());
+        } else if (holder instanceof DoubleChest dc) {
+            if (dc.getLeftSide() instanceof Chest left) {
+                ShopRecord r = findShopForChestBlock(left.getBlock());
+                if (r != null) return r;
+            }
+            if (dc.getRightSide() instanceof Chest right) {
+                return findShopForChestBlock(right.getBlock());
+            }
+        }
+        return null;
+    }
+
+    private void refreshShopSign(ShopRecord rec) {
+        World w = Bukkit.getWorld(rec.world);
+        if (w == null) return;
+        Block signBlock = w.getBlockAt(rec.signX, rec.signY, rec.signZ);
+        Block chestBlock = w.getBlockAt(rec.chestX, rec.chestY, rec.chestZ);
+        refreshSign(signBlock, rec, chestBlock);
     }
 
     private boolean isProtectedShopBlock(Block b) {
@@ -962,8 +999,17 @@ public final class GrandLandPlayerShopPlugin extends JavaPlugin implements Liste
 
     private static double parsePositive(String s) {
         try {
-            double v = Double.parseDouble(s);
-            return v > 0.0 && Double.isFinite(v) ? v : -1.0;
+            String clean = s.replace(",", "").replaceAll("\\s+", "").toLowerCase(Locale.ROOT);
+            double mult = 1.0;
+            if (clean.endsWith("k")) {
+                mult = 1_000.0;
+                clean = clean.substring(0, clean.length() - 1);
+            } else if (clean.endsWith("m")) {
+                mult = 1_000_000.0;
+                clean = clean.substring(0, clean.length() - 1);
+            }
+            double v = Double.parseDouble(clean) * mult;
+            return v > 0.0 && Double.isFinite(v) ? round2(v) : -1.0;
         } catch (NumberFormatException e) {
             return -1.0;
         }

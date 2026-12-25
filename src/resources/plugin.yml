@@ -1,5 +1,5 @@
 name: GrandLandPlayerShop
-version: 1.0.1
+version: 1.0.2
 main: com.grandland.playershop.GrandLandPlayerShopPlugin
 api-version: '1.21'
 depend:
