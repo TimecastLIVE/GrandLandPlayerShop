@@ -1,5 +1,7 @@
 package com.grandland.playershop;
 
+import com.griefdefender.api.GriefDefender;
+import com.griefdefender.api.claim.Claim;
 import net.milkbowl.vault.economy.Economy;
 import net.milkbowl.vault.economy.EconomyResponse;
 import org.bukkit.Bukkit;
@@ -75,6 +77,15 @@ public final class GrandLandPlayerShopPlugin extends JavaPlugin implements Liste
     private double shopTax;
     private boolean blockHopperExtract;
 
+    // Market World Floor Protection & Auto Stall Rent
+    private String marketWorldName;
+    private boolean marketFloorProtect;
+    private int marketFloorMaxY;
+    private double marketRentPerBlock;
+    private double marketRentProximityMax;
+    private double marketRentMaxDist;
+    private int marketRentRoundTo;
+
     // signLocKey -> ShopRecord
     private final Map<String, ShopRecord> shops = new LinkedHashMap<>();
     // chestLocKey -> signLocKey (fast lookup for protection / double-chest safety)
@@ -116,6 +127,14 @@ public final class GrandLandPlayerShopPlugin extends JavaPlugin implements Liste
         this.currencySymbol = getConfig().getString("currency-symbol", "\u26C3");
         this.shopTax = Math.max(0.0, Math.min(0.5, getConfig().getDouble("shop-tax", 0.0)));
         this.blockHopperExtract = getConfig().getBoolean("block-hopper-extract", true);
+
+        this.marketWorldName = getConfig().getString("market.world", "market").trim();
+        this.marketFloorProtect = getConfig().getBoolean("market.floor-protection-enabled", true);
+        this.marketFloorMaxY = getConfig().getInt("market.floor-max-y", -61);
+        this.marketRentPerBlock = Math.max(0.0, getConfig().getDouble("market.auto-rent.rate-per-block", 1.5));
+        this.marketRentProximityMax = Math.max(0.0, getConfig().getDouble("market.auto-rent.proximity-max-bonus", 200.0));
+        this.marketRentMaxDist = Math.max(1.0, getConfig().getDouble("market.auto-rent.proximity-max-distance", 150.0));
+        this.marketRentRoundTo = Math.max(1, getConfig().getInt("market.auto-rent.round-to", 5));
     }
 
     private boolean setupVault() {
@@ -124,6 +143,75 @@ public final class GrandLandPlayerShopPlugin extends JavaPlugin implements Liste
         if (rsp == null) return false;
         this.economy = rsp.getProvider();
         return this.economy != null;
+    }
+
+    // -------------------- Market Floor Protection & Auto Stall Rent --------------------
+
+    @EventHandler(priority = EventPriority.LOW, ignoreCancelled = true)
+    public void onAutoRentSign(SignChangeEvent event) {
+        String l0 = ChatColor.stripColor(event.getLine(0) != null ? event.getLine(0) : "").trim();
+        if (!l0.equalsIgnoreCase("[gd]")) return;
+
+        String l1 = ChatColor.stripColor(event.getLine(1) != null ? event.getLine(1) : "").trim();
+        if (!l1.toLowerCase(Locale.ROOT).startsWith("rent auto")) return;
+
+        Player player = event.getPlayer();
+        if (!player.hasPermission("grandlandplayershop.admin")) return;
+
+        RentCalc calc = calculateStallRent(event.getBlock().getLocation());
+        if (calc == null) {
+            player.sendMessage(color("&8[&6Market Rent&8] &cPlace the &e[gd] &crent sign inside a GriefDefender stall claim!"));
+            return;
+        }
+
+        // Preserve any trailing min/max arguments (e.g. "rent auto 1 7" -> "rent 245d 1 7")
+        String tail = l1.substring("rent auto".length()).trim();
+        String rewritten = tail.isEmpty() ? ("rent " + calc.dailyRent + "d") : ("rent " + calc.dailyRent + "d " + tail);
+        event.setLine(1, rewritten);
+
+        player.sendMessage(color("&8[&6Market Rent&8] &aAuto-priced stall at &e" + formatMoney(calc.dailyRent) + "/day "
+            + "&7(" + calc.area + " blocks \u00d7 " + formatMoney(marketRentPerBlock) + " = " + formatMoney(calc.sizeCost)
+            + " + " + formatMoney(calc.proxBonus) + " proximity @ " + (int) Math.round(calc.distance) + "m)"));
+    }
+
+    @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+    public void onMarketFloorBreak(BlockBreakEvent event) {
+        if (!marketFloorProtect || marketWorldName.isEmpty()) return;
+        Block block = event.getBlock();
+        if (!block.getWorld().getName().equalsIgnoreCase(marketWorldName)) return;
+        if (block.getY() > marketFloorMaxY) return;
+
+        Player player = event.getPlayer();
+        if (player.hasPermission("grandlandplayershop.admin")) return;
+
+        event.setCancelled(true);
+        player.sendMessage(color("&8[&6Market&8] &cYou cannot dig into the floor in the Market world — build above ground only!"));
+    }
+
+    private RentCalc calculateStallRent(Location loc) {
+        if (getServer().getPluginManager().getPlugin("GriefDefender") == null) return null;
+        World world = loc.getWorld();
+        if (world == null) return null;
+        try {
+            Claim claim = GriefDefender.getCore().getClaimAt(world.getUID(), loc.getBlockX(), loc.getBlockY(), loc.getBlockZ());
+            if (claim == null || claim.isWilderness()) return null;
+
+            int area = Math.max(1, claim.getArea());
+            double cx = (claim.getLesserBoundaryCorner().getX() + claim.getGreaterBoundaryCorner().getX()) / 2.0;
+            double cz = (claim.getLesserBoundaryCorner().getZ() + claim.getGreaterBoundaryCorner().getZ()) / 2.0;
+            Location spawn = world.getSpawnLocation();
+            double dist = Math.hypot(cx - spawn.getX(), cz - spawn.getZ());
+
+            double sizeCost = round2(area * marketRentPerBlock);
+            double factor = Math.max(0.0, 1.0 - (dist / marketRentMaxDist));
+            double proxBonus = round2(factor * marketRentProximityMax);
+            double raw = sizeCost + proxBonus;
+            int daily = Math.max(marketRentRoundTo, (int) (Math.round(raw / marketRentRoundTo) * marketRentRoundTo));
+            return new RentCalc(area, dist, sizeCost, proxBonus, daily);
+        } catch (Throwable t) {
+            getLogger().warning("Could not compute GD stall rent: " + t.getMessage());
+            return null;
+        }
     }
 
     // -------------------- Shop Creation (SignChangeEvent) --------------------
@@ -784,6 +872,22 @@ public final class GrandLandPlayerShopPlugin extends JavaPlugin implements Liste
             sender.sendMessage(color("&8[&6Player Shop&8] &aReloaded config (tax=" + Math.round(shopTax * 100) + "%)."));
             return true;
         }
+        if (sub.equals("rentprice") && sender instanceof Player p) {
+            if (!p.hasPermission("grandlandplayershop.admin")) {
+                p.sendMessage(color("&cNo permission."));
+                return true;
+            }
+            RentCalc calc = calculateStallRent(p.getLocation());
+            if (calc == null) {
+                p.sendMessage(color("&8[&6Market Rent&8] &cStand inside a GriefDefender stall claim to preview its auto rent."));
+                return true;
+            }
+            p.sendMessage(color("&8[&6Market Rent&8] &aAuto Rent: &e" + formatMoney(calc.dailyRent) + "/day"));
+            p.sendMessage(color("&7• Size: &f" + calc.area + " blocks \u00d7 " + formatMoney(marketRentPerBlock) + " = &e" + formatMoney(calc.sizeCost)));
+            p.sendMessage(color("&7• Spawn Proximity: &f" + (int) Math.round(calc.distance) + "m from spawn = &e+" + formatMoney(calc.proxBonus)));
+            p.sendMessage(color("&7• Place a sign inside with Line 1: &f[gd] &7and Line 2: &frent auto 1 7"));
+            return true;
+        }
         if (sub.equals("info") && sender instanceof Player p) {
             Block target = p.getTargetBlockExact(6);
             if (target == null || !shops.containsKey(locKey(target.getLocation()))) {
@@ -899,7 +1003,10 @@ public final class GrandLandPlayerShopPlugin extends JavaPlugin implements Liste
     public List<String> onTabComplete(CommandSender sender, Command command, String alias, String[] args) {
         if (args.length == 1) {
             List<String> opts = new ArrayList<>(Arrays.asList("help", "info", "list", "price", "amount"));
-            if (sender.hasPermission("grandlandplayershop.admin")) opts.add("reload");
+            if (sender.hasPermission("grandlandplayershop.admin")) {
+                opts.add("rentprice");
+                opts.add("reload");
+            }
             String pre = args[0].toLowerCase(Locale.ROOT);
             opts.removeIf(s -> !s.startsWith(pre));
             return opts;
@@ -1303,6 +1410,22 @@ public final class GrandLandPlayerShopPlugin extends JavaPlugin implements Liste
         @Override
         public Inventory getInventory() {
             return gui;
+        }
+    }
+
+    private static final class RentCalc {
+        final int area;
+        final double distance;
+        final double sizeCost;
+        final double proxBonus;
+        final int dailyRent;
+
+        RentCalc(int area, double distance, double sizeCost, double proxBonus, int dailyRent) {
+            this.area = area;
+            this.distance = distance;
+            this.sizeCost = sizeCost;
+            this.proxBonus = proxBonus;
+            this.dailyRent = dailyRent;
         }
     }
 

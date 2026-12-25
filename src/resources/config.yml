@@ -7,3 +7,19 @@ shop-tax: 0.0
 # Block hoppers from extracting items out of registered player shop chests
 # (Hoppers can still restock/feed into shop chests!)
 block-hopper-extract: true
+
+# Market World Floor Protection & Automatic Stall Rent Pricing
+market:
+  world: "market"
+  # Prevent non-admins from digging into or below the flat floor surface (Y <= -61)
+  floor-protection-enabled: true
+  floor-max-y: -61
+  # Automatic rent calculator for [gd] / "rent auto [min] [max]" signs
+  auto-rent:
+    # Daily rent per 2D claim block (e.g. 8x8 = 64 blocks * 1.50 = 96/day)
+    rate-per-block: 1.5
+    # Extra daily rent right at market spawn, scaling linearly down to 0 at proximity-max-distance
+    proximity-max-bonus: 200.0
+    proximity-max-distance: 150.0
+    # Round final daily rent to nearest multiple (e.g. 5 -> 245, 250, 255)
+    round-to: 5
