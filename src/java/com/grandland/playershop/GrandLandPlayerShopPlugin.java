@@ -483,8 +483,13 @@ public final class GrandLandPlayerShopPlugin extends JavaPlugin implements Liste
         buyer.sendMessage(color("&8[&6Player Shop&8] &aBought &e" + rec.amount + "x " + friendlyItemName(rec.item)
             + " &afrom &e" + rec.ownerName + " &afor &e" + formatMoney(rec.buyPrice) + "&a."));
 
+        boolean reported = recordActivityReport(
+            rec.owner, rec.ownerName, "pshop", "sale", buyer.getName(),
+            friendlyItemName(rec.item), rec.amount, ownerGets, rec.buyPrice, Math.max(0.0, round2(rec.buyPrice - ownerGets)),
+            rec.world + " (" + rec.signX + ", " + rec.signY + ", " + rec.signZ + ")"
+        );
         notifyOwner(rec.owner, "&8[&6Player Shop&8] &e" + buyer.getName() + " &abought &e" + rec.amount
-            + "x " + friendlyItemName(rec.item) + " &afor &e+" + formatMoney(ownerGets) + "&a!", ownerGets, rec.amount, true);
+            + "x " + friendlyItemName(rec.item) + " &afor &e+" + formatMoney(ownerGets) + "&a!", ownerGets, rec.amount, true, !reported);
         saveData();
     }
 
@@ -533,16 +538,21 @@ public final class GrandLandPlayerShopPlugin extends JavaPlugin implements Liste
         seller.sendMessage(color("&8[&6Player Shop&8] &aSold &e" + rec.amount + "x " + friendlyItemName(rec.item)
             + " &ato &e" + rec.ownerName + " &afor &e+" + formatMoney(sellerGets) + "&a."));
 
+        boolean reported = recordActivityReport(
+            rec.owner, rec.ownerName, "pshop", "purchase", seller.getName(),
+            friendlyItemName(rec.item), rec.amount, -rec.sellPrice, rec.sellPrice, 0.0,
+            rec.world + " (" + rec.signX + ", " + rec.signY + ", " + rec.signZ + ")"
+        );
         notifyOwner(rec.owner, "&8[&6Player Shop&8] &e" + seller.getName() + " &esold &e" + rec.amount
-            + "x " + friendlyItemName(rec.item) + " &eto your shop for &c-" + formatMoney(rec.sellPrice) + "&e.", -rec.sellPrice, rec.amount, false);
+            + "x " + friendlyItemName(rec.item) + " &eto your shop for &c-" + formatMoney(rec.sellPrice) + "&e.", -rec.sellPrice, rec.amount, false, !reported);
         saveData();
     }
 
-    private void notifyOwner(UUID ownerId, String onlineMsg, double deltaMoney, int items, boolean isSale) {
+    private void notifyOwner(UUID ownerId, String onlineMsg, double deltaMoney, int items, boolean isSale, boolean recordLegacyOffline) {
         Player online = Bukkit.getPlayer(ownerId);
         if (online != null && online.isOnline()) {
             online.sendMessage(color(onlineMsg));
-        } else {
+        } else if (recordLegacyOffline) {
             OfflineSummary sum = pendingSummaries.computeIfAbsent(ownerId, k -> new OfflineSummary());
             if (isSale) {
                 sum.earned = round2(sum.earned + deltaMoney);
@@ -551,6 +561,28 @@ public final class GrandLandPlayerShopPlugin extends JavaPlugin implements Liste
                 sum.spent = round2(sum.spent + Math.abs(deltaMoney));
                 sum.itemsBought += items;
             }
+        }
+    }
+
+    private boolean recordActivityReport(
+        UUID playerUuid, String playerName, String source, String action,
+        String actorName, String itemName, int quantity, double amountDelta,
+        double grossAmount, double taxAmount, String details
+    ) {
+        try {
+            org.bukkit.plugin.Plugin p = Bukkit.getPluginManager().getPlugin("GrandLandReports");
+            if (p == null || !p.isEnabled()) return false;
+            java.lang.reflect.Method m = p.getClass().getMethod(
+                "record",
+                UUID.class, String.class, String.class, String.class,
+                String.class, String.class, int.class, double.class,
+                double.class, double.class, String.class
+            );
+            Object res = m.invoke(null, playerUuid, playerName, source, action,
+                actorName, itemName, quantity, amountDelta, grossAmount, taxAmount, details);
+            return Boolean.TRUE.equals(res);
+        } catch (Throwable ignored) {
+            return false;
         }
     }
 
@@ -818,8 +850,13 @@ public final class GrandLandPlayerShopPlugin extends JavaPlugin implements Liste
         buyer.sendMessage(color("&8[&6Player Shop&8] &aBought &e1x " + friendlyItemName(purchased)
             + " &afrom &e" + rec.ownerName + " &afor &e" + formatMoney(rec.buyPrice) + "&a."));
 
+        boolean reported = recordActivityReport(
+            rec.owner, rec.ownerName, "pshop", "sale", buyer.getName(),
+            friendlyItemName(purchased), 1, ownerGets, rec.buyPrice, Math.max(0.0, round2(rec.buyPrice - ownerGets)),
+            "Browse Shop @ " + rec.world + " (" + rec.signX + ", " + rec.signY + ", " + rec.signZ + ")"
+        );
         notifyOwner(rec.owner, "&8[&6Player Shop&8] &e" + buyer.getName() + " &abought &e1x "
-            + friendlyItemName(purchased) + " &afor &e+" + formatMoney(ownerGets) + "&a!", ownerGets, 1, true);
+            + friendlyItemName(purchased) + " &afor &e+" + formatMoney(ownerGets) + "&a!", ownerGets, 1, true, !reported);
     }
 
     @EventHandler(priority = EventPriority.HIGHEST)
