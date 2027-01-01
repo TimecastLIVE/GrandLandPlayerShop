@@ -33,12 +33,14 @@ import org.bukkit.event.Listener;
 import org.bukkit.event.block.Action;
 import org.bukkit.event.block.BlockBreakEvent;
 import org.bukkit.event.block.BlockExplodeEvent;
+import org.bukkit.event.block.BlockPlaceEvent;
 import org.bukkit.event.block.SignChangeEvent;
 import org.bukkit.event.entity.EntityExplodeEvent;
 import org.bukkit.event.inventory.InventoryClickEvent;
 import org.bukkit.event.inventory.InventoryCloseEvent;
 import org.bukkit.event.inventory.InventoryDragEvent;
 import org.bukkit.event.inventory.InventoryMoveItemEvent;
+import org.bukkit.event.inventory.InventoryOpenEvent;
 import org.bukkit.event.player.PlayerInteractEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.inventory.EquipmentSlot;
@@ -701,6 +703,40 @@ public final class GrandLandPlayerShopPlugin extends JavaPlugin implements Liste
         }
     }
 
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onShopContainerOpen(InventoryOpenEvent event) {
+        if (!(event.getPlayer() instanceof Player p)) return;
+        ShopRecord rec = findShopForHolder(event.getInventory().getHolder());
+        if (rec == null) return;
+        if (!rec.owner.equals(p.getUniqueId()) && !p.hasPermission("grandlandplayershop.admin")) {
+            event.setCancelled(true);
+            p.sendMessage(color("&8[&6Player Shop&8] &cThis shop chest belongs to &e" + rec.ownerName + "&c! Click the &e[Shop] &csign to trade."));
+        }
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onAdjacentChestPlace(BlockPlaceEvent event) {
+        Block placed = event.getBlockPlaced();
+        Material mat = placed.getType();
+        if (mat != Material.CHEST && mat != Material.TRAPPED_CHEST) return;
+        Player p = event.getPlayer();
+        boolean isAdmin = p.hasPermission("grandlandplayershop.admin");
+        BlockFace[] faces = { BlockFace.NORTH, BlockFace.SOUTH, BlockFace.EAST, BlockFace.WEST };
+        for (BlockFace face : faces) {
+            Block adj = placed.getRelative(face);
+            if (adj.getType() != mat) continue;
+            ShopRecord existing = findShopForChestBlock(adj);
+            if (existing == null) continue;
+            if (!existing.owner.equals(p.getUniqueId()) && !isAdmin) {
+                event.setCancelled(true);
+                p.sendMessage(color("&8[&6Player Shop&8] &cYou cannot place a chest adjacent to &e" + existing.ownerName + "'s &cshop chest!"));
+                return;
+            }
+            final String sKey = locKey(existing.world, existing.signX, existing.signY, existing.signZ);
+            Bukkit.getScheduler().runTask(this, () -> indexChestHalves(placed, sKey));
+        }
+    }
+
     @EventHandler(priority = EventPriority.MONITOR)
     public void onInventoryClose(InventoryCloseEvent event) {
         ShopRecord rec = findShopForHolder(event.getInventory().getHolder());
@@ -718,7 +754,7 @@ public final class GrandLandPlayerShopPlugin extends JavaPlugin implements Liste
         Inventory chestInv = chest.getInventory();
         int size = chestInv.getSize();
         String title = color("&6" + rec.ownerName + "'s Shop &8(" + shortMoney(rec.buyPrice) + " ea)");
-        BrowseHolder holder = new BrowseHolder(rec, signBlock, chestBlock);
+        BrowseHolder holder = new BrowseHolder(rec, signBlock, chestBlock, rec.buyPrice);
         Inventory gui = Bukkit.createInventory(holder, size, title);
         holder.gui = gui;
         populateBrowseGui(gui, chestInv, rec);
@@ -790,6 +826,19 @@ public final class GrandLandPlayerShopPlugin extends JavaPlugin implements Liste
         if (chestBlock == null || !(chestBlock.getState() instanceof Chest chest)) {
             buyer.sendMessage(color("&8[&6Player Shop&8] &cThe chest for this shop is missing!"));
             buyer.closeInventory();
+            return;
+        }
+
+        if (rec.buyPrice <= 0.0 || Double.compare(rec.buyPrice, bh.expectedBuyPrice) != 0) {
+            buyer.playSound(buyer.getLocation(), Sound.BLOCK_NOTE_BLOCK_BASS, 0.8f, 0.8f);
+            if (rec.buyPrice <= 0.0) {
+                buyer.sendMessage(color("&8[&6Player Shop&8] &cThis shop is no longer selling items."));
+                buyer.closeInventory();
+            } else {
+                buyer.sendMessage(color("&8[&6Player Shop&8] &ePrice changed to &f" + formatMoney(rec.buyPrice)
+                    + " &ewhile you were browsing — refreshed GUI (no charge made)!"));
+                openBrowseGui(buyer, rec, bh.signBlock, chestBlock, chest);
+            }
             return;
         }
 
@@ -963,11 +1012,28 @@ public final class GrandLandPlayerShopPlugin extends JavaPlugin implements Liste
                 p.sendMessage(color("&8[&6Player Shop&8] &cInvalid price format. Examples: &e50&c, &eB 50&c, &eS 25&c, &eB 50 : S 25"));
                 return true;
             }
+            if (rec.browseMode) {
+                if (parsed[0] <= 0.0) {
+                    p.sendMessage(color("&8[&6Player Shop&8] &cBrowse Shops require a positive Buy price (e.g. &e/pshop price 500&c)."));
+                    return true;
+                }
+                parsed[1] = -1.0;
+            }
+            boolean buyChanged = Double.compare(rec.buyPrice, parsed[0]) != 0;
             rec.buyPrice = parsed[0];
             rec.sellPrice = parsed[1];
             saveData();
             Block chestBlock = getShopChestBlock(rec);
             if (chestBlock != null) refreshSign(target, rec, chestBlock);
+            if (rec.browseMode && buyChanged) {
+                for (Player viewer : Bukkit.getOnlinePlayers()) {
+                    Inventory top = viewer.getOpenInventory().getTopInventory();
+                    if (top != null && top.getHolder() instanceof BrowseHolder bh && bh.rec == rec) {
+                        viewer.closeInventory();
+                        viewer.sendMessage(color("&8[&6Player Shop&8] &eThe owner updated this Browse Shop's price to &f" + formatMoney(rec.buyPrice) + "&e."));
+                    }
+                }
+            }
             p.sendMessage(color("&8[&6Player Shop&8] &aUpdated shop price to " + describePrices(rec) + "&a!"));
             return true;
         }
@@ -1344,7 +1410,7 @@ public final class GrandLandPlayerShopPlugin extends JavaPlugin implements Liste
                 clean = clean.substring(0, clean.length() - 1);
             }
             double v = Double.parseDouble(clean) * mult;
-            return v > 0.0 && Double.isFinite(v) ? round2(v) : -1.0;
+            return v >= 0.01 && v <= 100_000_000.0 && Double.isFinite(v) ? round2(v) : -1.0;
         } catch (NumberFormatException e) {
             return -1.0;
         }
@@ -1436,12 +1502,14 @@ public final class GrandLandPlayerShopPlugin extends JavaPlugin implements Liste
         final ShopRecord rec;
         final Block signBlock;
         final Block chestBlock;
+        final double expectedBuyPrice;
         Inventory gui;
 
-        BrowseHolder(ShopRecord rec, Block signBlock, Block chestBlock) {
+        BrowseHolder(ShopRecord rec, Block signBlock, Block chestBlock, double expectedBuyPrice) {
             this.rec = rec;
             this.signBlock = signBlock;
             this.chestBlock = chestBlock;
+            this.expectedBuyPrice = expectedBuyPrice;
         }
 
         @Override
